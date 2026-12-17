@@ -4,9 +4,11 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 import tiktoken
+import time
 
 
 
+#--------------------------------------------------------------------------------------------------
 class CasualAttenstion(nn.Module):
 
     def __init__(self, config):
@@ -34,9 +36,10 @@ class CasualAttenstion(nn.Module):
         # att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
         # att = F.softmax(att, dim=-1)
         # y = att @ v
+
+
         # Changing With Flash Attention
-
-
+        y = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         y = self.c_proj(y)
         return y
@@ -161,18 +164,21 @@ elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
     device = "mps"
 print(f"Using Device : {device}")
 
-train_loader = DataLoaderLite(B=8, T=1024)
+train_loader = DataLoaderLite(B=16, T=1024)
 num_return_sequences = 5
 max_length = 30
 
 
-model = GPT(GPTConfig()) 
+model = GPT(GPTConfig(vocab_size=50304)) 
 model.to(device)
 model = torch.compile(model)
-import time
+
+
+# Optimizing The Learning Rate
+
 
 #optimizer
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
 for i in range(50):
     t0 = time.time()
     x, y = train_loader.next_batch()
@@ -182,7 +188,10 @@ for i in range(50):
         logits, loss = model(x, y)
     
     loss.backward()
+    # What this Line Of code is doing
+    # Get All The Parameters of the Model Square Them, Sum Them Up, Take The Square Root and Clip the Gradient Norm to 1.0
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     optimizer.step()
     torch.cuda.synchronize()
     t1 = time.time()
-    print(f"Step : {i}, loss : {loss.item()}, time : {t1 - t0}")
+    print(f"Step : {i} |  Loss : {loss.item()} | Time : {t1 - t0}")
