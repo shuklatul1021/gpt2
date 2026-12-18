@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import inspect
 import math
 import torch
 import torch.nn as nn
@@ -129,6 +130,30 @@ class GPT(nn.Module):
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
         return logits, loss
 
+    def configure_optimizer(self, weight_decay, learning_rate, device):
+        # start wil all the candidate parameters(that require gradients)
+        param_dict = {pn: p for pn, p in self.named_parameters()}
+        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
+
+        decay_params = [p for n, p in param_dict.items() if p.dim >= 2]
+        nodecay_params = [p for n, p in param_dict.items() if p.dim < 2]
+        optim_groups = [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": nodecay_params, "weight_decay": 0.0},
+        ]
+        num_decay_params = sum(p. numel() for p in decay_params)
+        num_nodecay_params = sum(p.numel() for p in nodecay_params)
+        print(f"Number of parameters to decay: {num_decay_params}")
+        print(f"Number of parameters not to decay: {num_nodecay_params}")
+        # There is Two Type of We Perform
+        # Which sould be weight decay and which is not
+        # not weight decay : bias, and 1d tensors
+        # Weight deacay : embedding and weight 
+        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and device == 'cuda'
+        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+        return optimizer
+
 
 class DataLoaderLite:
     def __init__(self, B, T):
@@ -164,9 +189,19 @@ elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
     device = "mps"
 print(f"Using Device : {device}")
 
-train_loader = DataLoaderLite(B=16, T=1024)
-num_return_sequences = 5
-max_length = 30
+torch.manual_seed(1337)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(1337)
+
+total_batch_size = 524288
+B = 16
+T = 1024
+assert total_batch_size % (B * T) == 0
+grad_accumulation_steps = total_batch_size // (B * T)
+print(f"Total batch size: {total_batch_size} = {B} (batch size) * {T} (sequence length) * {grad_accumulation_steps} (gradient accumulation steps)")
+
+train_loader = DataLoaderLite(B=B, T=T)
+torch.set_float32_matmul_precision('high')
 
 
 model = GPT(GPTConfig(vocab_size=50304)) 
@@ -175,23 +210,46 @@ model = torch.compile(model)
 
 
 # Optimizing The Learning Rate
+# cosine learning rate decay with warmup
 
-
+max_lr = 3e-4
+min_lr = max_lr * 0.1
+warmup_steps = 10
+max_steps = 50
+def get_lr(it):
+    if it < warmup_steps:
+        return max_lr * it / warmup_steps
+    if it > max_steps:
+        return min_lr
+    
+    decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)
+    assert 0 <= decay_ratio <= 1 
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+    return min_lr + coeff * (max_lr - min_lr)
+ 
 #optimizer
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
+optimizer = model.configure_optimizer(weight_decay=0.1, learning_rate=6e-4, device=device)
 for i in range(50):
     t0 = time.time()
-    x, y = train_loader.next_batch()
-    x, y = x.to(device), y.to(device)
-    optimizer.zero_grad()
-    with torch.autocast(device_type=device, dtype=torch.bfloat16):
-        logits, loss = model(x, y)
-    
-    loss.backward()
+
+    for micro_step in range(grad_accumulation_steps):
+        x, y = train_loader.next_batch()
+        x, y = x.to(device), y.to(device)
+        optimizer.zero_grad()
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            logits, loss = model(x, y)
+        loss = loss / grad_accumulation_steps # normalize the loss because it is averaged across microbatches
+        loss.backward()
+        
+
     # What this Line Of code is doing
     # Get All The Parameters of the Model Square Them, Sum Them Up, Take The Square Root and Clip the Gradient Norm to 1.0
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    lr = get_lr(i)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
+
     optimizer.step()
     torch.cuda.synchronize()
     t1 = time.time()
-    print(f"Step : {i} |  Loss : {loss.item()} | Time : {t1 - t0}")
+    print(f"Step : {i} |  Loss : {loss.item()} | Norm : {norm.item()} | Time : {t1 - t0}")
